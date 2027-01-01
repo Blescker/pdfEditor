@@ -1,0 +1,26 @@
+[package]
+name = "editor_pdf"
+version = "0.1.0"
+edition = "2024"
+description = "Editor de PDF de escritorio ligero en Rust puro"
+
+[dependencies]
+eframe = "0.37"
+egui = "0.37"
+hayro = { version = "0.9", features = ["embed-fonts"] }
+lopdf = "0.47"
+rfd = "0.18"
+anyhow = "1.0"
+skrifa = "0.49"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_UI_Controls_Dialogs",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
