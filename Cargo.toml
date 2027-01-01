@@ -5,13 +5,14 @@ edition = "2024"
 description = "Editor de PDF de escritorio ligero en Rust puro"
 
 [dependencies]
-eframe = "0.37"
+eframe = { version = "0.37", features = ["persistence"] }
 egui = "0.37"
 hayro = { version = "0.9", features = ["embed-fonts"] }
 lopdf = "0.47"
 rfd = "0.18"
 anyhow = "1.0"
 skrifa = "0.49"
+egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -24,3 +25,6 @@ windows = { version = "0.62", features = [
 [profile.release]
 opt-level = 3
 lto = "thin"
+
+[build-dependencies]
+winresource = "0.1"

@@ -1,6 +1,10 @@
+mod ventana;
+
+use crate::componentes as c;
 use crate::fonts::{
     curated_ui_fonts, egui_font_id, ensure_egui_font_registered, register_egui_fonts,
 };
+use crate::iconos::Icono;
 use crate::model::{
     CoverMode, DetectedTextLine, EditorSnapshot, FontChoice, FormField, FormFieldKind,
     OverlayItem, OverlayKind, StandardPdfFont, TextAlign, ToolMode, wrap_text_lines,
@@ -9,10 +13,11 @@ use crate::pdf_edit::{
     apply_edits_to_bytes, create_sample_pdf, extract_form_fields, save_pdf_file,
 };
 use crate::pdf_render::PdfRenderer;
+use crate::tema::{self, Paleta, PreferenciaTema};
 use crate::win_print::print_pdf_bytes;
 use eframe::egui::{
-    self, Align, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Key, Modifiers, Pos2,
-    Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
+    self, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Frame, Key, Margin, Modifiers, Pos2,
+    Rect, RichText, ScrollArea, Sense, Shadow, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
 use hayro::kurbo::Affine;
 use std::collections::HashMap;
@@ -63,6 +68,9 @@ struct CachedPageTexture {
     texture: TextureHandle,
 }
 
+/// Clave del tema elegido en el almacenamiento de eframe.
+const CLAVE_TEMA: &str = "tema";
+
 pub struct PdfEditorApp {
     file_path: Option<PathBuf>,
     pdf_bytes: Vec<u8>,
@@ -108,12 +116,24 @@ pub struct PdfEditorApp {
     dirty: bool,
     status_msg: String,
     error_msg: Option<String>,
+
+    pref_tema: PreferenciaTema,
+    inspector_open: bool,
+    narrow_window: bool,
+    focus_search: bool,
 }
 
 impl PdfEditorApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         register_egui_fonts(&cc.egui_ctx);
-        Self::configure_visuals(&cc.egui_ctx);
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        tema::instalar(&cc.egui_ctx);
+        let pref_tema = cc
+            .storage
+            .and_then(|s| s.get_string(CLAVE_TEMA))
+            .map(|t| PreferenciaTema::desde_texto(&t))
+            .unwrap_or_default();
+        tema::aplicar_preferencia(&cc.egui_ctx, pref_tema);
         let available_fonts = curated_ui_fonts();
         let default_font = available_fonts
             .iter()
@@ -159,17 +179,11 @@ impl PdfEditorApp {
             dirty: false,
             status_msg: "Abre un archivo PDF o arrastra uno a la ventana.".to_string(),
             error_msg: None,
+            pref_tema,
+            inspector_open: true,
+            narrow_window: false,
+            focus_search: false,
         }
-    }
-
-    fn configure_visuals(ctx: &egui::Context) {
-        let mut visuals = egui::Visuals::light();
-        visuals.window_corner_radius = CornerRadius::same(6);
-        visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
-        visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
-        visuals.widgets.active.corner_radius = CornerRadius::same(5);
-        visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
-        ctx.set_visuals(visuals);
     }
 
     fn open_pdf_dialog(&mut self) {
@@ -473,6 +487,15 @@ impl PdfEditorApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let wants_kb = ctx.egui_wants_keyboard_input();
 
+        if ctx.input_mut(|i| {
+            i.consume_shortcut(&egui::KeyboardShortcut::new(
+                Modifiers::CTRL | Modifiers::SHIFT,
+                Key::T,
+            ))
+        }) {
+            self.pref_tema = self.pref_tema.alternar(ctx.theme());
+            tema::aplicar_preferencia(ctx, self.pref_tema);
+        }
         if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(Modifiers::CTRL, Key::O))) {
             self.open_pdf_dialog();
         }
@@ -491,6 +514,7 @@ impl PdfEditorApp {
         }
         if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(Modifiers::CTRL, Key::F))) {
             self.left_tab = LeftTab::Search;
+            self.focus_search = true;
         }
 
         if !wants_kb {
@@ -550,165 +574,51 @@ impl PdfEditorApp {
         }
     }
 
-    fn show_toolbar(&mut self, ui: &mut egui::Ui) {
-        let has_doc = self.renderer.is_some();
-
-        // Row 1: File, Print, History, Pagination, and Zoom (never clipped).
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("📂 Abrir").on_hover_text("Ctrl+O").clicked() {
-                self.open_pdf_dialog();
-            }
-            if ui
-                .add_enabled(has_doc, egui::Button::new("💾 Guardar"))
-                .on_hover_text("Ctrl+S")
-                .clicked()
-            {
-                self.save_pdf(false);
-            }
-            if ui
-                .add_enabled(has_doc, egui::Button::new("Guardar como..."))
-                .on_hover_text("Ctrl+Shift+S")
-                .clicked()
-            {
-                self.save_pdf(true);
-            }
-            if ui
-                .add_enabled(has_doc, egui::Button::new("🖨 Imprimir"))
-                .on_hover_text("Impresión nativa (Ctrl+P)")
-                .clicked()
-            {
-                self.print_current_document();
-            }
-
-            ui.separator();
-
-            if ui
-                .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("↩"))
-                .on_hover_text("Deshacer (Ctrl+Z)")
-                .clicked()
-            {
-                self.undo();
-            }
-            if ui
-                .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("↪"))
-                .on_hover_text("Rehacer (Ctrl+Y)")
-                .clicked()
-            {
-                self.redo();
-            }
-
-            if has_doc {
-                ui.separator();
-                if ui
-                    .add_enabled(self.current_page > 0, egui::Button::new("◀"))
-                    .clicked()
-                {
-                    self.current_page -= 1;
-                    self.inline_edit_overlay_id = None;
-                    self.inline_edit_field_idx = None;
-                    self.copy_selection_rect = None;
-                }
-                ui.label(format!(
-                    "Pág. {} / {}",
-                    self.current_page + 1,
-                    self.page_count.max(1)
-                ));
-                if ui
-                    .add_enabled(
-                        self.current_page + 1 < self.page_count,
-                        egui::Button::new("▶"),
-                    )
-                    .clicked()
-                {
-                    self.current_page += 1;
-                    self.inline_edit_overlay_id = None;
-                    self.inline_edit_field_idx = None;
-                    self.copy_selection_rect = None;
-                }
-
-                ui.separator();
-
-                if ui.button("➖").on_hover_text("Alejar (Ctrl + -)").clicked() {
-                    self.zoom = (self.zoom - 0.15).clamp(0.25, 4.0);
-                }
-                ui.label(format!("{:.0}%", self.zoom * 100.0));
-                if ui.button("➕").on_hover_text("Acercar (Ctrl + +)").clicked() {
-                    self.zoom = (self.zoom + 0.15).clamp(0.25, 4.0);
-                }
-                if ui.button("100%").on_hover_text("Restablecer (Ctrl + 0)").clicked() {
-                    self.zoom = 1.0;
-                }
-            }
-        });
-
-        ui.separator();
-
-        // Row 2: Editing & selection tools.
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.tool, ToolMode::Select, "🖱 Rellenar / Mover")
-                .on_hover_text("Rellenar formularios o mover/editar cajas");
-            ui.selectable_value(&mut self.tool, ToolMode::CopyText, "📋 Copiar texto")
-                .on_hover_text("Selecciona texto del PDF y cópialo con Ctrl+C");
-            ui.selectable_value(
-                &mut self.tool,
-                ToolMode::EditExistingText,
-                "✏ Editar texto del PDF",
-            )
-            .on_hover_text(
-                "Clic sobre una celda o línea de texto para editarla con la misma fuente sin mover lo de al lado",
-            );
-            ui.selectable_value(&mut self.tool, ToolMode::AddText, "🔤 Añadir texto")
-                .on_hover_text("Clic o arrastra para añadir texto nuevo");
-            ui.selectable_value(&mut self.tool, ToolMode::Whiteout, "⬜ Tapar zona")
-                .on_hover_text("Arrastra para cubrir contenido con color sólido");
-
-            if self.tool == ToolMode::CopyText && !self.copied_text_preview.is_empty() {
-                ui.separator();
-                let ctx = ui.ctx().clone();
-                if ui.button("Copiar selección (Ctrl+C)").clicked() {
-                    self.copy_selected_text_to_clipboard(&ctx);
-                }
-            }
-        });
-    }
-
     fn show_left_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.left_tab, LeftTab::FormFields, "Formularios");
-            ui.selectable_value(&mut self.left_tab, LeftTab::Overlays, "Ediciones");
-            ui.selectable_value(&mut self.left_tab, LeftTab::Search, "Buscar");
-        });
-        ui.separator();
+        egui::Panel::bottom("consejo")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::new().inner_margin(Margin { left: 14, right: 14, top: 8, bottom: 14 }))
+            .show(ui, |ui| {
+                c::consejo(
+                    ui,
+                    "Con Editar texto del PDF haz clic en cualquier texto para cambiarlo. Detecta su fuente, negrita o cursiva, tamaño y color, y solo tapa el texto original: el resto no se mueve.\nCtrl + rueda para zoom.",
+                );
+            });
 
-        match self.left_tab {
-            LeftTab::FormFields => self.show_form_fields_sidebar(ui),
-            LeftTab::Overlays => self.show_overlays_sidebar(ui),
-            LeftTab::Search => self.show_search_replace_sidebar(ui),
-        }
+        egui::CentralPanel::default()
+            .frame(Frame::new().inner_margin(Margin { left: 14, right: 14, top: 14, bottom: 0 }))
+            .show(ui, |ui| match self.left_tab {
+                LeftTab::FormFields => self.show_form_fields_sidebar(ui),
+                LeftTab::Overlays => self.show_overlays_sidebar(ui),
+                LeftTab::Search => self.show_search_replace_sidebar(ui),
+            });
     }
 
     fn show_form_fields_sidebar(&mut self, ui: &mut egui::Ui) {
+        let nota = match self.form_fields.len() {
+            0 => String::new(),
+            1 => "1 campo".to_string(),
+            n => format!("{n} campos"),
+        };
+        c::titulo_panel(ui, "Formularios", &nota);
+        ui.add_space(6.0);
+
         if self.form_fields.is_empty() {
-            ui.label(
-                RichText::new("Este PDF no contiene campos de formulario (AcroForm).")
-                    .weak()
-                    .size(12.0),
-            );
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "Usa \"Editar texto del PDF\" para clicar cualquier celda o texto (ej. M3) y cambiarlo manteniendo su fuente sin mover el resto del documento.",
+            let (titulo, ayuda) = if self.renderer.is_some() {
+                (
+                    "Este PDF no contiene campos de formulario",
+                    "Usa \"Editar texto del PDF\" para hacer clic en cualquier celda o texto (ej. M3) y cambiarlo manteniendo su fuente sin mover el resto del documento.",
                 )
-                .size(12.0),
-            );
+            } else {
+                ("Sin documento", "Los campos de formulario del PDF aparecerán aquí.")
+            };
+            c::caja_vacia(ui, Icono::Formularios, titulo, ayuda);
             return;
         }
 
-        ui.horizontal(|ui| {
-            ui.label("Filtrar:");
-            ui.text_edit_singleline(&mut self.field_filter);
-        });
-        ui.separator();
+        c::campo_con_icono(ui, Icono::Buscar, &mut self.field_filter, "Filtrar campos…");
+        ui.add_space(4.0);
 
         let filter = self.field_filter.to_lowercase();
         let mut jump_to: Option<(usize, usize)> = None;
@@ -724,13 +634,25 @@ impl PdfEditorApp {
                 let page_idx = self.form_fields[idx].page_index;
                 let selected = self.selected_field_idx == Some(idx);
 
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        let label = format!("P.{} • {}", page_idx + 1, name);
-                        if ui.selectable_label(selected, label).clicked() {
-                            jump_to = Some((page_idx, idx));
-                        }
-                    });
+                let p = Paleta::actual(ui.ctx());
+                let borde = if selected { p.acento } else { p.borde };
+                let marco = Frame::new()
+                    .stroke(Stroke::new(1.0, borde))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::same(8));
+                marco.show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let titulo = RichText::new(format!("{name} · pág. {}", page_idx + 1))
+                        .size(12.0)
+                        .family(tema::inter_medio());
+                    let resp = ui.add(
+                        egui::Button::selectable(selected, titulo)
+                            .truncate()
+                            .min_size(Vec2::new(ui.available_width(), 26.0)),
+                    );
+                    if resp.on_hover_text(&name).clicked() {
+                        jump_to = Some((page_idx, idx));
+                    }
 
                     let prev_snap = self.snapshot();
                     let field = &mut self.form_fields[idx];
@@ -799,8 +721,22 @@ impl PdfEditorApp {
     }
 
     fn show_overlays_sidebar(&mut self, ui: &mut egui::Ui) {
+        let aqui = self.overlays.iter().filter(|o| o.page_index == self.current_page).count();
+        let nota = if self.overlays.is_empty() {
+            String::new()
+        } else {
+            format!("{aqui} en esta página")
+        };
+        c::titulo_panel(ui, "Ediciones", &nota);
+        ui.add_space(6.0);
+
         if self.overlays.is_empty() {
-            ui.label(RichText::new("No hay cajas de texto ni tapados añadidos.").weak());
+            c::caja_vacia(
+                ui,
+                Icono::Ediciones,
+                "Todavía no hay ediciones",
+                "Los textos editados o añadidos y las zonas tapadas aparecerán aquí.",
+            );
             return;
         }
 
@@ -808,26 +744,39 @@ impl PdfEditorApp {
         let mut delete_req: Option<u64> = None;
 
         ScrollArea::vertical().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
             for item in &self.overlays {
                 let selected = self.selected_overlay_id == Some(item.id);
-                let title = match item.kind {
-                    OverlayKind::Whiteout => format!("P.{} • ⬜ Tapado", item.page_index + 1),
+                let pag = item.page_index + 1;
+                let (icono, titulo, detalle) = match item.kind {
+                    OverlayKind::Whiteout => (
+                        Icono::TaparZona,
+                        "Zona tapada",
+                        format!("{:.0} × {:.0} pt · pág. {pag}", item.width, item.height),
+                    ),
                     OverlayKind::TextBox => {
-                        let preview: String = item.text.chars().take(24).collect();
-                        let preview = preview.replace('\n', " ");
-                        format!(
-                            "P.{} • 🔤 {}",
-                            item.page_index + 1,
-                            if preview.is_empty() { "(vacío)" } else { &preview }
-                        )
+                        // Las cajas creadas a partir de texto del PDF conservan su línea base.
+                        let (icono, titulo) = if item.exact_baseline {
+                            (Icono::Editar, "Texto editado")
+                        } else {
+                            (Icono::AnadirTexto, "Texto añadido")
+                        };
+                        let detalle = if item.text.is_empty() {
+                            format!("(vacío) · pág. {pag}")
+                        } else {
+                            let corto: String = item.text.chars().take(16).collect();
+                            let puntos = if item.text.chars().count() > 16 { "…" } else { "" };
+                            format!("“{corto}{puntos}” · pág. {pag}")
+                        };
+                        (icono, titulo, detalle)
                     }
                 };
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(selected, title).clicked() {
-                        select_req = Some((item.page_index, item.id));
-                    }
-                    if ui.small_button("🗑").clicked() {
+                ui.push_id(item.id, |ui| {
+                    let (fila, papelera) = c::fila_edicion(ui, icono, titulo, &detalle, selected);
+                    if papelera.clicked() {
                         delete_req = Some(item.id);
+                    } else if fila.clicked() {
+                        select_req = Some((item.page_index, item.id));
                     }
                 });
             }
@@ -849,27 +798,25 @@ impl PdfEditorApp {
     }
 
     fn show_search_replace_sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.label("Buscar texto en el PDF:");
-        ui.add(egui::TextEdit::singleline(&mut self.search_query).hint_text("Texto a buscar..."));
-        ui.add_space(4.0);
-        ui.label("Reemplazar por:");
-        ui.add(egui::TextEdit::singleline(&mut self.replace_query).hint_text("Nuevo texto..."));
-        ui.add_space(8.0);
+        c::titulo_panel(ui, "Buscar", "");
+        ui.add_space(6.0);
+        let campo = c::campo_con_icono(ui, Icono::Buscar, &mut self.search_query, "Texto a buscar…");
+        if self.focus_search {
+            campo.request_focus();
+            self.focus_search = false;
+        }
+        c::campo_con_icono(ui, Icono::Editar, &mut self.replace_query, "Reemplazar por…");
+        ui.add_space(2.0);
 
         let has_doc = self.renderer.is_some();
         let can_run = has_doc && !self.search_query.trim().is_empty();
 
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(can_run, egui::Button::new("Reemplazar en página"))
-                .clicked()
-            {
+        ui.add_enabled_ui(can_run, |ui| {
+            let ancho = ui.available_width();
+            if c::boton_secundario(ui, None, "Reemplazar en esta página", ancho).clicked() {
                 self.run_search_replace(false);
             }
-            if ui
-                .add_enabled(can_run, egui::Button::new("Reemplazar todo"))
-                .clicked()
-            {
+            if c::boton_secundario(ui, None, "Reemplazar en todo el documento", ancho).clicked() {
                 self.run_search_replace(true);
             }
         });
@@ -883,10 +830,13 @@ impl PdfEditorApp {
                 .into_iter()
                 .filter(|l| l.text.to_lowercase().contains(&query))
                 .collect();
-            ui.label(format!("Coincidencias en esta página: {}", matches.len()));
+            c::etiqueta(ui, &format!("Coincidencias en esta página: {}", matches.len()));
             ScrollArea::vertical().show(ui, |ui| {
                 for m in matches {
-                    if ui.button(&m.text).clicked() {
+                    let boton = egui::Button::new(&m.text)
+                        .truncate()
+                        .min_size(Vec2::new(ui.available_width(), 34.0));
+                    if ui.add(boton).on_hover_text("Editar este texto").clicked() {
                         self.create_overlay_from_detected_line(&m);
                     }
                 }
@@ -951,6 +901,35 @@ impl PdfEditorApp {
     }
 
     fn show_right_inspector(&mut self, ui: &mut egui::Ui) {
+        let kind = self
+            .selected_overlay_id
+            .and_then(|id| self.overlays.iter().find(|o| o.id == id))
+            .map(|o| o.kind);
+        let has_field = self
+            .selected_field_idx
+            .is_some_and(|i| i < self.form_fields.len());
+        let titulo = match kind {
+            Some(OverlayKind::TextBox) => "Propiedades del texto",
+            Some(OverlayKind::Whiteout) => "Propiedades del tapado",
+            None if has_field => "Campo de formulario",
+            None if self.tool == ToolMode::CopyText => "Texto seleccionado",
+            None => "Estilo por defecto",
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(titulo).size(15.0).family(tema::inter_semibold()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if c::boton_icono(ui, Icono::Siguiente, "Ocultar propiedades", true, 28.0).clicked() {
+                    self.inspector_open = false;
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.show_inspector_body(ui));
+    }
+
+    fn show_inspector_body(&mut self, ui: &mut egui::Ui) {
         if let Some(sel_id) = self.selected_overlay_id
             && let Some(pos) = self.overlays.iter().position(|o| o.id == sel_id)
         {
@@ -962,14 +941,8 @@ impl PdfEditorApp {
             {
                 let available_fonts = &self.available_fonts;
                 let item = &mut self.overlays[pos];
-                ui.heading(match item.kind {
-                    OverlayKind::TextBox => "Propiedades del texto",
-                    OverlayKind::Whiteout => "Propiedades del tapado",
-                });
-                ui.separator();
-
                 if item.kind == OverlayKind::TextBox {
-                    ui.label("Contenido:");
+                    c::etiqueta(ui, "Contenido");
                     if ui
                         .add(
                             egui::TextEdit::multiline(&mut item.text)
@@ -982,10 +955,11 @@ impl PdfEditorApp {
                     }
                     ui.add_space(6.0);
 
-                    ui.label("Fuente:");
+                    c::etiqueta(ui, "Fuente");
                     egui::ComboBox::from_id_salt("insp_font")
                         .selected_text(item.font.display_label())
-                        .width(f32::INFINITY)
+                        .truncate()
+                        .width(ui.available_width())
                         .show_ui(ui, |ui| {
                             // Keep the detected original PDF font at the top if this item came from existing text.
                             if let FontChoice::Original(_) = &item.font {
@@ -1005,52 +979,39 @@ impl PdfEditorApp {
                             }
                         });
 
-                    ui.horizontal(|ui| {
-                        ui.label("Tamaño (pt):");
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut item.font_size)
-                                    .range(5.0..=72.0)
-                                    .speed(0.25),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
+                    changed |= c::propiedad(ui, "Tamaño", |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut item.font_size)
+                                .range(5.0..=72.0)
+                                .suffix(" pt")
+                                .speed(0.25),
+                        )
+                        .changed()
                     });
+                    changed |= c::propiedad(ui, "Color del texto", |ui| {
+                        ui.color_edit_button_srgb(&mut item.text_color).changed()
+                    });
+                    let mut opacity_pct = (item.text_alpha * 100.0).round();
+                    if c::propiedad(ui, "Opacidad", |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut opacity_pct)
+                                .range(5.0..=100.0)
+                                .suffix(" %")
+                                .speed(1.0),
+                        )
+                        .changed()
+                    }) {
+                        item.text_alpha = (opacity_pct / 100.0).clamp(0.05, 1.0);
+                        changed = true;
+                    }
 
-                    ui.horizontal(|ui| {
-                        ui.label("Alineación:");
-                        for a in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
-                            if ui.selectable_value(&mut item.align, a, a.label()).changed() {
-                                changed = true;
-                            }
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Color texto:");
-                        if ui.color_edit_button_srgb(&mut item.text_color).changed() {
-                            changed = true;
-                        }
-                        let mut opacity_pct = (item.text_alpha * 100.0).round();
-                        ui.label("Opacidad:");
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut opacity_pct)
-                                    .range(5.0..=100.0)
-                                    .suffix("%")
-                                    .speed(1.0),
-                            )
-                            .changed()
-                        {
-                            item.text_alpha = (opacity_pct / 100.0).clamp(0.05, 1.0);
-                            changed = true;
-                        }
-                    });
+                    c::etiqueta(ui, "Alineación");
+                    let opciones = [TextAlign::Left, TextAlign::Center, TextAlign::Right]
+                        .map(|a| (a, a.label()));
+                    changed |= c::grupo_opciones(ui, &mut item.align, &opciones);
 
                     ui.separator();
-                    ui.label("Tapado del fondo:");
+                    c::etiqueta(ui, "Tapado del fondo");
                     let mut mode_idx = match item.cover_mode {
                         CoverMode::OriginalTextOnly(_) => 0,
                         CoverMode::FullBox => 1,
@@ -1064,8 +1025,9 @@ impl PdfEditorApp {
                         .radio_value(
                             &mut mode_idx,
                             0,
-                            "Solo texto original (no tapa bordes)",
+                            "Solo el texto original",
                         )
+                        .on_hover_text("No tapa bordes ni columnas vecinas")
                         .changed()
                     {
                         item.cover_mode = CoverMode::OriginalTextOnly(orig_cover);
@@ -1088,55 +1050,39 @@ impl PdfEditorApp {
                 }
 
                 if !matches!(item.cover_mode, CoverMode::None) {
-                    ui.horizontal(|ui| {
-                        ui.label("Color tapado:");
-                        if ui.color_edit_button_srgb(&mut item.bg_color).changed() {
-                            changed = true;
-                        }
+                    changed |= c::propiedad(ui, "Color del tapado", |ui| {
+                        ui.color_edit_button_srgb(&mut item.bg_color).changed()
                     });
                 }
 
                 ui.separator();
-                ui.label("Posición y tamaño (pt):");
-                egui::Grid::new("rect_grid").num_columns(2).show(ui, |ui| {
-                    ui.label("X:");
-                    if ui.add(egui::DragValue::new(&mut item.x).speed(0.5)).changed() {
-                        changed = true;
-                    }
-                    ui.label("Y:");
-                    if ui.add(egui::DragValue::new(&mut item.y).speed(0.5)).changed() {
-                        changed = true;
-                    }
-                    ui.label("Ancho:");
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut item.width)
-                                .range(10.0..=2000.0)
-                                .speed(0.5),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.label("Alto:");
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut item.height)
-                                .range(8.0..=2000.0)
-                                .speed(0.5),
-                        )
-                        .changed()
-                    {
-                        changed = true;
+                c::etiqueta(ui, "Posición y tamaño (pt)");
+                egui::Grid::new("rect_grid").num_columns(4).min_col_width(0.0).show(ui, |ui| {
+                    for (nombre, valor, rango, fin) in [
+                        ("X", &mut item.x, f32::NEG_INFINITY..=f32::INFINITY, false),
+                        ("Y", &mut item.y, f32::NEG_INFINITY..=f32::INFINITY, true),
+                        ("Ancho", &mut item.width, 10.0..=2000.0, false),
+                        ("Alto", &mut item.height, 8.0..=2000.0, true),
+                    ] {
+                        c::etiqueta(ui, nombre);
+                        let control = egui::DragValue::new(valor)
+                            .range(rango)
+                            .max_decimals(1)
+                            .speed(0.5);
+                        changed |= ui.add_sized([72.0, 30.0], control).changed();
+                        if fin {
+                            ui.end_row();
+                        }
                     }
                 });
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("📋 Duplicar").clicked() {
+                    let ancho = (ui.available_width() - 6.0) * 0.5;
+                    if c::boton_secundario(ui, Some(Icono::Copiar), "Duplicar", ancho).clicked() {
                         duplicate = true;
                     }
-                    if ui.button("🗑 Eliminar").clicked() {
+                    if c::boton_secundario(ui, Some(Icono::Papelera), "Eliminar", ancho).clicked() {
                         delete = true;
                     }
                 });
@@ -1176,9 +1122,7 @@ impl PdfEditorApp {
         if let Some(field_idx) = self.selected_field_idx
             && let Some(field) = self.form_fields.get(field_idx)
         {
-            ui.heading("Campo de formulario");
-            ui.separator();
-            ui.label(RichText::new(&field.name).strong());
+            ui.label(RichText::new(&field.name).family(tema::inter_semibold()));
             ui.label(format!("Página {}", field.page_index + 1));
             ui.add_space(6.0);
 
@@ -1186,7 +1130,7 @@ impl PdfEditorApp {
             let field_mut = &mut self.form_fields[field_idx];
             let changed = match &field_mut.kind {
                 FormFieldKind::Text => {
-                    ui.label("Valor:");
+                    c::etiqueta(ui, "Valor");
                     ui.add(
                         egui::TextEdit::multiline(&mut field_mut.value)
                             .desired_rows(if field_mut.multiline { 4 } else { 2 })
@@ -1230,8 +1174,6 @@ impl PdfEditorApp {
         }
 
         if self.tool == ToolMode::CopyText {
-            ui.heading("Texto seleccionado");
-            ui.separator();
             if self.copied_text_preview.is_empty() {
                 ui.label(
                     RichText::new(
@@ -1248,71 +1190,46 @@ impl PdfEditorApp {
                 );
                 ui.add_space(6.0);
                 let ctx = ui.ctx().clone();
-                if ui.button("📋 Copiar al portapapeles").clicked() {
+                let ancho = ui.available_width();
+                if c::boton_secundario(ui, Some(Icono::Copiar), "Copiar al portapapeles", ancho).clicked() {
                     self.copy_selected_text_to_clipboard(&ctx);
                 }
             }
             return;
         }
 
-        ui.heading("Estilo por defecto");
-        ui.separator();
-        ui.label("Fuente al añadir texto:");
+        c::etiqueta(ui, "Fuente al añadir texto");
         egui::ComboBox::from_id_salt("def_font")
             .selected_text(self.default_font.display_label())
-            .width(f32::INFINITY)
+            .truncate()
+            .width(ui.available_width())
             .show_ui(ui, |ui| {
                 for f in &self.available_fonts {
                     ui.selectable_value(&mut self.default_font, f.clone(), f.display_label());
                 }
             });
-        ui.horizontal(|ui| {
-            ui.label("Tamaño (pt):");
+        c::propiedad(ui, "Tamaño", |ui| {
             ui.add(
                 egui::DragValue::new(&mut self.default_font_size)
                     .range(5.0..=72.0)
+                    .suffix(" pt")
                     .speed(0.5),
-            );
+            )
         });
-        ui.horizontal(|ui| {
-            ui.label("Color:");
-            ui.color_edit_button_srgb(&mut self.default_text_color);
+        c::propiedad(ui, "Color", |ui| {
+            ui.color_edit_button_srgb(&mut self.default_text_color)
         });
         ui.checkbox(&mut self.default_whiteout_bg, "Tapar fondo con blanco");
-        ui.separator();
-        ui.label(
-            RichText::new(
-                "Consejo:\n• \"Editar texto del PDF\" detecta automáticamente fuente, cursiva/negrita, tamaño y color.\n• Solo tapa el texto original para no tapar bordes ni mover columnas vecinas.\n• Ctrl + Rueda para zoom.",
-            )
-            .size(11.5)
-            .weak(),
-        );
     }
 
     fn show_canvas(&mut self, ui: &mut egui::Ui) {
         if self.renderer.is_none() {
-            ui.centered_and_justified(|ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(60.0);
-                    ui.heading("Editor de PDF en Rust");
-                    ui.add_space(8.0);
-                    ui.label(
-                        "Abre un PDF existente, arrastra un archivo aquí, o crea uno de prueba.",
-                    );
-                    ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("📂 Abrir archivo PDF...").clicked() {
-                            self.open_pdf_dialog();
-                        }
-                        if ui.button("📝 Crear PDF de muestra").clicked() {
-                            self.create_and_open_sample();
-                        }
-                    });
-                });
-            });
+            self.show_welcome(ui);
             return;
         }
 
+        let p = Paleta::actual(ui.ctx());
+        let lienzo = ui.max_rect();
         let page_idx = self.current_page;
         let Some((page_w, page_h)) = self
             .renderer
@@ -1345,17 +1262,13 @@ impl PdfEditorApp {
                 ui.horizontal(|ui| {
                     ui.add_space(left_margin);
                     ui.vertical(|ui| {
-                        ui.add_space(16.0);
+                        ui.add_space(28.0);
                         let (page_rect, response) =
                             ui.allocate_exact_size(display_size, Sense::click_and_drag());
+                        let sombra = Shadow { offset: [0, 8], blur: 28, spread: 0, color: p.sombra };
+                        ui.painter().add(sombra.as_shape(page_rect, CornerRadius::same(2)));
                         let painter = ui.painter_at(page_rect.expand(8.0));
-
-                        painter.rect_filled(
-                            page_rect.translate(Vec2::new(3.0, 4.0)),
-                            CornerRadius::ZERO,
-                            Color32::from_black_alpha(35),
-                        );
-                        painter.rect_filled(page_rect, CornerRadius::ZERO, Color32::WHITE);
+                        painter.rect_filled(page_rect, CornerRadius::same(2), p.pagina);
 
                         if let Some(tid) = tex_id {
                             painter.image(
@@ -1365,13 +1278,6 @@ impl PdfEditorApp {
                                 Color32::WHITE,
                             );
                         }
-
-                        painter.rect_stroke(
-                            page_rect,
-                            CornerRadius::ZERO,
-                            Stroke::new(1.0, Color32::from_gray(190)),
-                            StrokeKind::Outside,
-                        );
 
                         self.draw_form_fields_on_canvas(&painter, page_rect, page_idx, zoom);
                         self.draw_overlays_on_canvas(&painter, page_rect, page_idx, zoom);
@@ -1409,11 +1315,15 @@ impl PdfEditorApp {
                             }
                         }
 
-                        self.show_inline_editors(&ctx, page_rect, page_idx, zoom);
-                        ui.add_space(24.0);
+                        self.draw_selection_chip(ui.painter(), page_rect, lienzo);
+                        self.show_inline_editors(&ctx, page_rect, page_idx, zoom, lienzo);
+                        // Deja sitio para la barra flotante al final de la página.
+                        ui.add_space(84.0);
                     });
                 });
             });
+
+        self.show_floating_bar(&ctx, lienzo);
     }
 
     fn draw_form_fields_on_canvas(
@@ -1423,6 +1333,7 @@ impl PdfEditorApp {
         page_idx: usize,
         zoom: f32,
     ) {
+        let p = Paleta::actual(painter.ctx());
         for (idx, field) in self.form_fields.iter().enumerate() {
             if field.page_index != page_idx {
                 continue;
@@ -1435,20 +1346,20 @@ impl PdfEditorApp {
                 painter.rect_filled(
                     r,
                     CornerRadius::same(2),
-                    Color32::from_rgba_unmultiplied(245, 249, 255, 235),
+                    p.pagina.gamma_multiply(0.92),
                 );
             } else {
                 painter.rect_filled(
                     r,
                     CornerRadius::same(2),
-                    Color32::from_rgba_unmultiplied(37, 99, 235, 22),
+                    p.acento.gamma_multiply(0.09),
                 );
             }
 
             let stroke_color = if is_sel {
-                Color32::from_rgb(37, 99, 235)
+                p.acento
             } else {
-                Color32::from_rgba_unmultiplied(37, 99, 235, 110)
+                p.acento.gamma_multiply(0.45)
             };
             painter.rect_stroke(
                 r,
@@ -1491,6 +1402,7 @@ impl PdfEditorApp {
         page_idx: usize,
         zoom: f32,
     ) {
+        let p = Paleta::actual(painter.ctx());
         for item in &self.overlays {
             if item.page_index != page_idx {
                 continue;
@@ -1553,25 +1465,20 @@ impl PdfEditorApp {
                 painter.rect_stroke(
                     r,
                     CornerRadius::ZERO,
-                    Stroke::new(1.5, Color32::from_rgb(37, 99, 235)),
+                    Stroke::new(1.5, p.acento),
                     StrokeKind::Outside,
                 );
                 for handle in resize_handle_rects(r) {
-                    painter.rect_filled(handle.1, CornerRadius::same(1), Color32::WHITE);
+                    painter.rect_filled(handle.1, CornerRadius::ZERO, p.pagina);
                     painter.rect_stroke(
                         handle.1,
-                        CornerRadius::same(1),
-                        Stroke::new(1.2, Color32::from_rgb(37, 99, 235)),
+                        CornerRadius::ZERO,
+                        Stroke::new(1.5, p.acento),
                         StrokeKind::Inside,
                     );
                 }
             } else if item.kind == OverlayKind::Whiteout && item.bg_color == [255, 255, 255] {
-                painter.rect_stroke(
-                    r,
-                    CornerRadius::ZERO,
-                    Stroke::new(0.8, Color32::from_rgba_unmultiplied(160, 160, 160, 140)),
-                    StrokeKind::Inside,
-                );
+                c::rectangulo_punteado(painter, r, Stroke::new(1.5, p.acento));
             }
         }
     }
@@ -1585,6 +1492,7 @@ impl PdfEditorApp {
         zoom: f32,
         detected_lines: &[DetectedTextLine],
     ) {
+        let p = Paleta::actual(ui.ctx());
         let Some(hover_pos) = response.hover_pos() else {
             return;
         };
@@ -1603,12 +1511,12 @@ impl PdfEditorApp {
             painter.rect_filled(
                 r,
                 CornerRadius::same(2),
-                Color32::from_rgba_unmultiplied(79, 70, 229, 28),
+                p.acento.gamma_multiply(0.11),
             );
             painter.rect_stroke(
                 r,
                 CornerRadius::same(2),
-                Stroke::new(1.4, Color32::from_rgb(79, 70, 229)),
+                Stroke::new(1.4, p.acento),
                 StrokeKind::Outside,
             );
             ui.ctx().set_cursor_icon(CursorIcon::Text);
@@ -1629,6 +1537,7 @@ impl PdfEditorApp {
         zoom: f32,
         detected_lines: &[DetectedTextLine],
     ) {
+        let p = Paleta::actual(ui.ctx());
         ui.ctx().set_cursor_icon(CursorIcon::Text);
 
         if response.clicked()
@@ -1699,7 +1608,7 @@ impl PdfEditorApp {
             painter.rect_stroke(
                 sel_screen,
                 CornerRadius::same(2),
-                Stroke::new(1.0, Color32::from_rgb(37, 99, 235)),
+                Stroke::new(1.0, p.acento),
                 StrokeKind::Inside,
             );
             let sel_rect = Rect::from_min_size(Pos2::new(sel[0], sel[1]), Vec2::new(sel[2], sel[3]));
@@ -1713,7 +1622,7 @@ impl PdfEditorApp {
                     painter.rect_filled(
                         sr,
                         CornerRadius::same(2),
-                        Color32::from_rgba_unmultiplied(37, 99, 235, 65),
+                        p.acento.gamma_multiply(0.25),
                     );
                 }
             }
@@ -1810,6 +1719,7 @@ impl PdfEditorApp {
         page_idx: usize,
         zoom: f32,
     ) {
+        let p = Paleta::actual(ui.ctx());
         if let Some(hover_pos) = response.hover_pos()
             && self.tool == ToolMode::Select
             && let Some(sel_id) = self.selected_overlay_id
@@ -2066,12 +1976,12 @@ impl PdfEditorApp {
                     painter.rect_filled(
                         preview,
                         CornerRadius::ZERO,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 200),
+                        p.pagina.gamma_multiply(0.78),
                     );
                     painter.rect_stroke(
                         preview,
                         CornerRadius::ZERO,
-                        Stroke::new(1.5, Color32::from_rgb(37, 99, 235)),
+                        Stroke::new(1.5, p.acento),
                         StrokeKind::Inside,
                     );
                 }
@@ -2132,6 +2042,7 @@ impl PdfEditorApp {
         page_rect: Rect,
         page_idx: usize,
         zoom: f32,
+        lienzo: Rect,
     ) {
         if let Some(edit_id) = self.inline_edit_overlay_id
             && let Some(pos) = self
@@ -2148,14 +2059,20 @@ impl PdfEditorApp {
 
             egui::Area::new(egui::Id::unique(("inline_overlay", edit_id)))
                 .fixed_pos(item_rect.min)
-                .order(egui::Order::Foreground)
+                .constrain(false)
+                .order(egui::Order::Middle)
                 .show(ctx, |ui| {
+                    // Se escribe sobre la página, que es blanca también en tema oscuro.
+                    *ui.visuals_mut() = tema::visuals(&tema::CLARO, false);
+                    ui.shrink_clip_rect(lienzo);
                     let o = &mut self.overlays[pos];
                     let font = egui_font_id(&o.font, o.font_size * zoom);
                     let alpha_u8 = (o.text_alpha * 255.0).round().clamp(10.0, 255.0) as u8;
                     let resp = ui.add_sized(
                         item_rect.size().max(Vec2::new(110.0, 22.0)),
                         egui::TextEdit::multiline(&mut o.text)
+                            .desired_rows(1)
+                            .margin(Margin::symmetric(1, 0))
                             .font(font)
                             .text_color(Color32::from_rgba_unmultiplied(
                                 o.text_color[0],
@@ -2190,8 +2107,12 @@ impl PdfEditorApp {
 
             egui::Area::new(egui::Id::unique(("inline_field", field_idx)))
                 .fixed_pos(r.min)
-                .order(egui::Order::Foreground)
+                .constrain(false)
+                .order(egui::Order::Middle)
                 .show(ctx, |ui| {
+                    // Se escribe sobre la página, que es blanca también en tema oscuro.
+                    *ui.visuals_mut() = tema::visuals(&tema::CLARO, false);
+                    ui.shrink_clip_rect(lienzo);
                     let f = &mut self.form_fields[field_idx];
                     match &f.kind {
                         FormFieldKind::Text => {
@@ -2201,6 +2122,7 @@ impl PdfEditorApp {
                             } else {
                                 egui::TextEdit::singleline(&mut f.value).font(font)
                             };
+                            let edit = edit.desired_rows(1).margin(Margin::symmetric(3, 1));
                             let resp = ui.add_sized(r.size().max(Vec2::new(60.0, 20.0)), edit);
                             if self.request_inline_focus {
                                 resp.request_focus();
@@ -2278,6 +2200,14 @@ impl PdfEditorApp {
 }
 
 impl eframe::App for PdfEditorApp {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(CLAVE_TEMA, self.pref_tema.como_texto().to_owned());
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_shortcuts(&ctx);
@@ -2287,59 +2217,77 @@ impl eframe::App for PdfEditorApp {
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
-            .unwrap_or("Sin archivo");
+            .unwrap_or("Sin archivo")
+            .to_owned();
         let dirty_mark = if self.dirty { " *" } else { "" };
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-            "Editor PDF Rust — {file_label}{dirty_mark}"
+            "Editor PDF — {file_label}{dirty_mark}"
         )));
 
-        egui::Panel::top("toolbar")
-            .min_size(64.0)
+        let p = Paleta::actual(&ctx);
+        // Con escalas como 125 % puede quedar un píxel libre entre paneles: que no se vea el fondo.
+        ui.painter().rect_filled(ui.max_rect(), CornerRadius::ZERO, p.borde);
+        let barra = |fondo: Color32, x: i8| {
+            Frame::new().fill(fondo).inner_margin(Margin::symmetric(x, 0))
+        };
+
+        egui::Panel::top("barra_titulo")
+            .exact_size(34.0)
             .resizable(false)
-            .show(ui, |ui| {
-                self.show_toolbar(ui);
-            });
+            .frame(barra(p.barras, 0))
+            .show(ui, |ui| self.show_title_bar(ui, &format!("{file_label}{dirty_mark}")));
+
+        egui::Panel::top("toolbar")
+            .exact_size(54.0)
+            .resizable(false)
+            .frame(barra(p.paneles, 14))
+            .show(ui, |ui| self.show_toolbar(ui));
 
         egui::Panel::bottom("status_bar")
-            .exact_size(26.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(err) = &self.error_msg {
-                        ui.colored_label(Color32::from_rgb(200, 30, 30), format!("⚠ {err}"));
-                    } else {
-                        ui.label(&self.status_msg);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Campos: {} | Ediciones: {}",
-                                self.form_fields.len(),
-                                self.overlays.len()
-                            ))
-                            .weak()
-                            .size(11.5),
-                        );
-                    });
-                });
-            });
+            .exact_size(30.0)
+            .resizable(false)
+            .frame(barra(p.barras, 14))
+            .show(ui, |ui| self.show_status_bar(ui));
+
+        egui::Panel::left("riel")
+            .exact_size(60.0)
+            .resizable(false)
+            .frame(Frame::new().fill(p.barras).inner_margin(Margin { top: 12, ..Margin::ZERO }))
+            .show(ui, |ui| self.show_rail(ui));
 
         egui::Panel::left("left_panel")
-            .default_size(255.0)
-            .min_size(205.0)
+            .default_size(300.0)
+            .min_size(230.0)
+            .frame(Frame::new().fill(p.paneles))
+            .show(ui, |ui| self.show_left_panel(ui));
+
+        // Al estrechar la ventana se oculta el panel derecho para dejar sitio a la página;
+        // sigue a un clic de distancia.
+        let narrow = ctx.content_rect().width() < 1060.0;
+        if narrow != self.narrow_window {
+            self.narrow_window = narrow;
+            self.inspector_open = !narrow;
+        }
+
+        if self.inspector_open {
+            egui::Panel::right("right_panel")
+                .default_size(272.0)
+                .min_size(250.0)
+                .frame(Frame::new().fill(p.paneles).inner_margin(Margin::symmetric(16, 14)))
+                .show(ui, |ui| self.show_right_inspector(ui));
+        }
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.lienzo))
             .show(ui, |ui| {
-                self.show_left_panel(ui);
+                let lienzo = ui.max_rect();
+                self.show_canvas(ui);
+                if !self.inspector_open {
+                    self.show_inspector_toggle(&ctx, lienzo);
+                }
             });
 
-        egui::Panel::right("right_panel")
-            .default_size(265.0)
-            .min_size(215.0)
-            .show(ui, |ui| {
-                self.show_right_inspector(ui);
-            });
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.show_canvas(ui);
-        });
+        Self::handle_window_resize(&ctx);
     }
 }
 

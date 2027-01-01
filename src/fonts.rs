@@ -78,7 +78,7 @@ fn registered_egui_set() -> &'static Mutex<HashSet<String>> {
 }
 
 fn egui_font_defs() -> &'static Mutex<egui::FontDefinitions> {
-    EGUI_FONT_DEFS.get_or_init(|| Mutex::new(egui::FontDefinitions::default()))
+    EGUI_FONT_DEFS.get_or_init(|| Mutex::new(crate::tema::definiciones_fuentes()))
 }
 
 fn font_search_dirs() -> Vec<PathBuf> {
