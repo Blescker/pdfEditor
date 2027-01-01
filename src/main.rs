@@ -21,12 +21,13 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 900.0])
+            .with_inner_size([1360.0, 760.0])
             .with_min_inner_size([900.0, 580.0])
             .with_drag_and_drop(true)
             .with_decorations(false)
             .with_icon(icono)
             .with_title("Editor PDF"),
+        centered: true,
         // Solo se guarda el tema, no la posición de la ventana.
         persist_window: false,
         ..Default::default()
